@@ -117,3 +117,74 @@ export function formatCellName(cell: Pick<GridCell, "row" | "column">): string {
 function clamp(value: number): number {
   return Math.max(5, Math.min(98, value));
 }
+
+export const CANDIDATE_MIN_COVERAGE = 0.5;
+export const LOW_COVERAGE_THRESHOLD = 0.75;
+
+export const MISSING_DATA_RULE =
+  "A missing factor value is omitted from that cell's weighted average (numerator and denominator). It is not scored as zero or as negative evidence. Weighted coverage reports how much of the active weight had data.";
+
+export interface RankedCell extends AnalysisCell {
+  rank: number | null;
+  sensitivity: { min: number | null; max: number | null };
+  eligible: boolean;
+}
+
+/** Rank scored cells with ≥ 50% weighted coverage by descending score (ties broken by cell id for determinism). */
+export function rankCells(
+  cells: GridCell[],
+  weights: Record<FactorId, number>,
+  active: FactorId[],
+): RankedCell[] {
+  const analysis = analyzeCells(cells, weights, active);
+  const eligible = analysis
+    .filter((cell) => cell.score !== null && cell.coverage >= CANDIDATE_MIN_COVERAGE)
+    .sort((a, b) => (b.score! - a.score!) || a.id.localeCompare(b.id));
+  const ranks = new Map(eligible.map((cell, index) => [cell.id, index + 1]));
+  return analysis.map((cell) => ({
+    ...cell,
+    rank: ranks.get(cell.id) ?? null,
+    eligible: ranks.has(cell.id),
+    sensitivity: sensitivityRange(cell, weights, active),
+  }));
+}
+
+export interface FactorContribution {
+  factor: FactorId;
+  value: number | null;
+  normalizedWeight: number;
+  /** Share of the available weight used for this cell (renormalized over factors with data). */
+  effectiveWeight: number;
+  /** Points this factor adds to the cell score: value × effectiveWeight. */
+  points: number;
+}
+
+export function factorContributions(
+  cell: GridCell,
+  weights: Record<FactorId, number>,
+  active: FactorId[],
+): FactorContribution[] {
+  const normalized = normalizeWeights(weights, active);
+  const available = active.reduce((sum, factor) => sum + (cell.factors[factor] === null ? 0 : normalized[factor]), 0);
+  return active.map((factor) => {
+    const value = cell.factors[factor];
+    const effectiveWeight = value === null || !available ? 0 : normalized[factor] / available;
+    return { factor, value, normalizedWeight: normalized[factor], effectiveWeight, points: value === null ? 0 : value * effectiveWeight };
+  });
+}
+
+export interface WeightWarnings {
+  noActiveFactors: boolean;
+  allZeroWeights: boolean;
+  lowCoverageCells: number;
+  unscoredCells: number;
+}
+
+export function weightWarnings(cells: AnalysisCell[], weights: Record<FactorId, number>, active: FactorId[]): WeightWarnings {
+  return {
+    noActiveFactors: active.length === 0,
+    allZeroWeights: active.length > 0 && active.every((factor) => weights[factor] <= 0),
+    lowCoverageCells: cells.filter((cell) => cell.score !== null && cell.coverage < LOW_COVERAGE_THRESHOLD).length,
+    unscoredCells: cells.filter((cell) => cell.score === null).length,
+  };
+}
