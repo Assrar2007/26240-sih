@@ -4,6 +4,8 @@ export interface ImportedPoint {
   longitude: number;
   latitude: number;
   sourceName: string;
+  /** Primitive feature properties / extra CSV columns, stringified and truncated for safe display. */
+  attributes: Record<string, string>;
 }
 
 export interface ImportResult {
@@ -13,6 +15,8 @@ export interface ImportResult {
 
 export const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
 const MAX_FEATURES = 5000;
+const MAX_ATTRIBUTES = 12;
+const MAX_ATTRIBUTE_LENGTH = 120;
 
 export function parseSpatialFile(fileName: string, text: string, byteLength: number): ImportResult {
   if (byteLength > MAX_UPLOAD_BYTES) throw new Error("File exceeds the 2 MB upload limit.");
@@ -53,6 +57,7 @@ function parseGeoJson(fileName: string, text: string): ImportResult {
       Number(coordinates[0]),
       Number(coordinates[1]),
       fileName,
+      safeAttributes(Object.entries(properties).filter(([key]) => key !== "name" && key !== "label")),
     );
   });
   return { points, warning: duplicateWarning(points) };
@@ -61,7 +66,8 @@ function parseGeoJson(fileName: string, text: string): ImportResult {
 function parseCsv(fileName: string, text: string): ImportResult {
   const lines = text.trim().replace(/^\uFEFF/, "").split(/\r?\n/);
   if (lines.length < 2) throw new Error("CSV must include a header and at least one point.");
-  const headers = lines[0].split(",").map((header) => header.trim().toLowerCase());
+  const rawHeaders = lines[0].split(",").map((header) => header.trim());
+  const headers = rawHeaders.map((header) => header.toLowerCase());
   const longitudeIndex = headers.indexOf("longitude");
   const latitudeIndex = headers.indexOf("latitude");
   const crsIndex = headers.indexOf("crs");
@@ -70,6 +76,7 @@ function parseCsv(fileName: string, text: string): ImportResult {
     throw new Error("CSV headers must include longitude, latitude, and crs.");
   }
   if (lines.length - 1 > MAX_FEATURES) throw new Error("File contains more than 5,000 points.");
+  const reserved = new Set([longitudeIndex, latitudeIndex, crsIndex, labelIndex]);
   const points = lines.slice(1).map((line, index) => {
     const columns = line.split(",").map((column) => column.trim());
     if (columns[crsIndex] !== "EPSG:4326") throw new Error(`Row ${index + 2} must declare EPSG:4326.`);
@@ -80,16 +87,32 @@ function parseCsv(fileName: string, text: string): ImportResult {
       Number(columns[longitudeIndex]),
       Number(columns[latitudeIndex]),
       fileName,
+      safeAttributes(rawHeaders.map((header, i) => [header, columns[i]] as [string, unknown]).filter((_, i) => !reserved.has(i))),
     );
   });
   return { points, warning: duplicateWarning(points) };
 }
 
-function makePoint(id: string, label: string, longitude: number, latitude: number, sourceName: string): ImportedPoint {
+/** Keep only primitive values, limit count and length; nested objects/arrays are summarised, never rendered as HTML. */
+export function safeAttributes(entries: Array<[string, unknown]>): Record<string, string> {
+  const result: Record<string, string> = {};
+  entries.slice(0, MAX_ATTRIBUTES).forEach(([key, value]) => {
+    const cleanKey = key.trim().slice(0, 40);
+    if (!cleanKey) return;
+    let text: string;
+    if (value === null || value === undefined || value === "") return;
+    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") text = String(value);
+    else text = Array.isArray(value) ? "[list omitted]" : "[object omitted]";
+    result[cleanKey] = text.length > MAX_ATTRIBUTE_LENGTH ? `${text.slice(0, MAX_ATTRIBUTE_LENGTH)}…` : text;
+  });
+  return result;
+}
+
+function makePoint(id: string, label: string, longitude: number, latitude: number, sourceName: string, attributes: Record<string, string> = {}): ImportedPoint {
   if (!label.trim() || !Number.isFinite(longitude) || !Number.isFinite(latitude) || longitude < -180 || longitude > 180 || latitude < -90 || latitude > 90) {
     throw new Error(`Point "${label}" has invalid WGS84 coordinates.`);
   }
-  return { id, label, longitude, latitude, sourceName };
+  return { id, label, longitude, latitude, sourceName, attributes };
 }
 
 function duplicateWarning(points: ImportedPoint[]): string {
